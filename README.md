@@ -105,16 +105,44 @@ To deploy on every push instead, connect the repository under **Workers & Pages 
 
 ### ⚠️ Protect your deployment
 
-**The app does not include authentication yet.** Anyone who knows the URL can read and modify your data. Before sharing the link or adding real expenses, put it behind **[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)** (free for up to 50 users):
+The app has no login of its own: it relies on **[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/)** (free for up to 50 users), and **a deployed Worker refuses every request until Access is configured** — you will see a `503` until you finish these steps.
 
 1. In the Cloudflare dashboard, set up **Zero Trust** (pick a team name and the Free plan).
-2. Go to **Workers & Pages → expense-tracker → Settings → Domains & Routes** and enable Cloudflare Access for **workers.dev** and **Preview URLs**.
-3. Edit the generated Access policy so it only allows the email addresses of the people who should use the app.
-4. Check it in a private window: you should see a Cloudflare login screen, not the app.
+2. Go to **Workers & Pages → expense-tracker → Access → Protect this Worker behind Access** and choose **All traffic**. This covers every URL of the Worker — `workers.dev`, previews, and any custom domain, including ones you add later.
+3. Choose a policy that only allows the email addresses of the people who should use the app.
+4. Open the Access application in **Zero Trust → Access → Applications**, rename it `AccessPoint_FinanceApp` so it matches the secret below, and copy its **Application Audience (AUD) Tag**.
+5. Give the Worker its Access settings. They are not secret, but they are yours, so they live in Cloudflare instead of the repo:
 
-If you add a custom domain later, it needs its own Access application.
+   ```sh
+   pnpm wrangler secret put ACCESS_TEAM_DOMAIN   # https://<your-team>.cloudflareaccess.com
+   pnpm wrangler secret put ACCESSPOINT_FINANCEAPP_AUD  # the AUD tag from step 4
+   ```
 
-Once Access is on, `pnpm dev` needs to get through it too, because Wrangler reaches your remote database through a preview on that `workers.dev` domain. Install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/) and Wrangler will open the Access login in your browser the first time you start the dev server.
+6. Check it in a private window: you should see a Cloudflare login screen, then the app.
+
+On every request the Worker verifies the token Access attaches (`Cf-Access-Jwt-Assertion`) against your team's signing keys. If Access is ever switched off or misconfigured, requests arrive without a valid token and get a `403` instead of your data. Each path only accepts tokens for its own Access application: `ACCESSPOINT_FINANCEAPP_AUD` for the app, `ACCESSPOINT_FINANCEAPP_MCP_AUD` for `/mcp` (see [Connect Claude](#connect-claude-optional)). Both accept a comma-separated list, to rotate an application without downtime.
+
+`pnpm dev` skips the check, because Access is never in front of localhost. It still needs to get through Access to reach your remote database, since Wrangler goes through a preview of the Worker: install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation/) and Wrangler will open the Access login in your browser the first time you start the dev server. `pnpm preview` runs the production build, check included, so it answers `503` or `403` locally.
+
+## Connect Claude (optional)
+
+The Worker exposes a read-only [MCP](https://modelcontextprotocol.io) server at `/mcp`, so Claude (desktop, web or phone) can answer questions like "who owes whom in Home?". It has three tools: `list_groups`, `get_group_balances` and `list_expenses`. Nothing can change the ledger through it.
+
+Claude cannot log in through a browser, so `/mcp` is reached through a **[Cloudflare MCP server portal](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/mcp-portals/)**: Claude signs in to the portal with OAuth, and the portal calls your Worker with an Access service token. The portal needs a domain on your Cloudflare account; the Worker itself can stay on `workers.dev`.
+
+1. **Zero Trust → Access → Service credentials → Service Tokens**: create a token and keep its Client ID and Client Secret.
+2. **Zero Trust → Access → Applications**: add a **self-hosted** application named `AccessPoint_FinanceApp_mcp` for `<your-worker-hostname>/mcp` with a single **Service Auth** policy that includes that token. Being more specific, it takes precedence over the Worker-wide login for that path.
+3. Give the Worker this application's AUD tag. `/mcp` accepts only tokens for this audience, and the rest of the app never does, so the service token cannot reach anything but the read-only tools — and until this secret is set, `/mcp` answers `503`:
+
+   ```sh
+   pnpm wrangler secret put ACCESSPOINT_FINANCEAPP_MCP_AUD  # the AUD tag of AccessPoint_FinanceApp_mcp
+   ```
+
+4. **Zero Trust → Access controls → MCP Portals → MCP servers → Add MCP server**: URL `https://<your-worker-hostname>/mcp`, authenticated with custom headers `CF-Access-Client-Id` and `CF-Access-Client-Secret` set to the token from step 1.
+5. **Add server portal** on a subdomain of your domain (for example `mcp.example.com`), add the server with **Require user auth** off, and allow only your email.
+6. In Claude, add a **custom connector** with the URL `https://mcp.example.com/mcp`. If the portal's Access application restricts redirect URIs, allow `https://claude.ai/api/mcp/auth_callback`.
+
+The service token never touches the repo or the Worker: only the portal holds it.
 
 ## Scripts
 
@@ -149,10 +177,12 @@ src/
 │   ├── components/      # App components (+ shadcn-svelte primitives in ui/)
 │   ├── domain/          # Pure logic: money, splits, balances, wording
 │   └── server/
+│       ├── access.ts    # Cloudflare Access token verification
 │       ├── db/          # Drizzle schema and client
+│       ├── mcp/         # MCP server and its read-only tools
 │       └── queries/     # Database queries, one file per entity
-├── routes/              # Home (groups, people, categories) and group detail
-└── hooks.server.ts      # Attaches the database to each request
+├── routes/              # Home (groups, people, categories), group detail, and /mcp
+└── hooks.server.ts      # Verifies Access, then attaches the database to each request
 drizzle/                 # SQL migrations
 seed/                    # Default currencies and categories
 ```
