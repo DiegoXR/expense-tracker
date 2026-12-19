@@ -19,4 +19,5 @@ VALUES
   ('CNY', 'Chinese Yuan',        '¥',   2, 'zh-CN', 1, 8),
   ('PHP', 'Philippine Peso',     '₱',   2, 'en-PH', 1, 9),
   ('SGD', 'Singapore Dollar',    'S$',  2, 'en-SG', 1, 10),
-  ('HKD', 'Hong Kong Dollar',    'HK$', 2, 'zh-HK', 1, 11);
+  ('HKD', 'Hong Kong Dollar',    'HK$', 2, 'zh-HK', 1, 11),
+  ('THB', 'Thai Baht',           '฿',   2, 'th-TH', 1, 12);
