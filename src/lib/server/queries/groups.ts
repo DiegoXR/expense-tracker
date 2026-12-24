@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Database } from '$lib/server/db';
 import {
 	currencies,
@@ -15,7 +15,17 @@ import type { GroupSummary, GroupView, MemberSummary } from '$lib/domain/types';
 export type GroupWithTotal = {
 	group: GroupSummary;
 	totalMinor: number;
+	archivedAt: Date | null;
 };
+
+/** Which groups a read should see. The app shows only active ones; MCP can ask for history. */
+export type GroupStatus = 'active' | 'archived' | 'all';
+
+function statusFilter(status: GroupStatus) {
+	if (status === 'active') return isNull(groups.archivedAt);
+	if (status === 'archived') return isNotNull(groups.archivedAt);
+	return undefined;
+}
 
 const currencyColumns = {
 	code: currencies.code,
@@ -32,19 +42,23 @@ const currencyColumns = {
  * them here: D1 bills on rows read, and the overview only needs one number per
  * group however many expenses it holds.
  */
-export async function listGroupsWithTotals(db: Database): Promise<GroupWithTotal[]> {
+export async function listGroupsWithTotals(
+	db: Database,
+	{ status = 'active' }: { status?: GroupStatus } = {}
+): Promise<GroupWithTotal[]> {
 	const rows = await db
 		.select({
 			id: groups.id,
 			name: groups.name,
 			description: groups.description,
+			archivedAt: groups.archivedAt,
 			...currencyColumns,
 			totalMinor: sql<number>`coalesce(sum(${expenses.totalMinor}), 0)`
 		})
 		.from(groups)
 		.innerJoin(currencies, eq(currencies.code, groups.currencyCode))
 		.leftJoin(expenses, eq(expenses.groupId, groups.id))
-		.where(isNull(groups.archivedAt))
+		.where(statusFilter(status))
 		.groupBy(groups.id)
 		.orderBy(asc(groups.name));
 
@@ -61,12 +75,20 @@ export async function listGroupsWithTotals(db: Database): Promise<GroupWithTotal
 				allowDecimals: row.allowDecimals
 			}
 		},
-		totalMinor: Number(row.totalMinor)
+		totalMinor: Number(row.totalMinor),
+		archivedAt: row.archivedAt
 	}));
 }
 
-/** One group with its active roster, or null when the id does not exist. */
-export async function getGroup(db: Database, groupId: string): Promise<GroupView | null> {
+/**
+ * One group with its active roster, or null when the id does not exist.
+ * Archived groups count as missing unless `includeArchived` is set.
+ */
+export async function getGroup(
+	db: Database,
+	groupId: string,
+	{ includeArchived = false }: { includeArchived?: boolean } = {}
+): Promise<(GroupView & { archivedAt: Date | null }) | null> {
 	// Deliberately `Promise.all`, not `db.batch`.
 	//
 	// D1 returns batched rows as objects keyed by column name. This join emits two
@@ -81,11 +103,12 @@ export async function getGroup(db: Database, groupId: string): Promise<GroupView
 				id: groups.id,
 				name: groups.name,
 				description: groups.description,
+				archivedAt: groups.archivedAt,
 				...currencyColumns
 			})
 			.from(groups)
 			.innerJoin(currencies, eq(currencies.code, groups.currencyCode))
-			.where(and(eq(groups.id, groupId), isNull(groups.archivedAt))),
+			.where(and(eq(groups.id, groupId), includeArchived ? undefined : isNull(groups.archivedAt))),
 		db
 			.select({
 				id: groupMembers.id,
@@ -126,7 +149,8 @@ export async function getGroup(db: Database, groupId: string): Promise<GroupView
 			locale: row.locale,
 			allowDecimals: row.allowDecimals
 		},
-		members
+		members,
+		archivedAt: row.archivedAt
 	};
 }
 

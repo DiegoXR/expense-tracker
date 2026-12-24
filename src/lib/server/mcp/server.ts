@@ -24,6 +24,16 @@ function notFound(groupId: string): CallToolResult {
 	};
 }
 
+function groupInfo(group: GroupView & { archivedAt: Date | null }) {
+	return {
+		id: group.id,
+		name: group.name,
+		currency: group.currency.code,
+		archived: group.archivedAt !== null,
+		archivedAt: group.archivedAt?.toISOString() ?? null
+	};
+}
+
 function memberName(group: GroupView, memberId: string): string {
 	return group.members.find((member) => member.id === memberId)?.person.name ?? 'Former member';
 }
@@ -41,7 +51,9 @@ export function createExpenseMcpServer(db: Database): McpServer {
 			instructions:
 				'Shared-expense ledger. Groups have members and one currency. A positive balance ' +
 				'means the group owes that member; negative means the member owes the group. ' +
-				'Balances in a group always sum to zero. Use list_groups to find group ids.'
+				'Balances in a group always sum to zero. Use list_groups to find group ids. ' +
+				'Archived groups are closed but keep their full history: list_groups includes ' +
+				'them (archived: true) and every tool can read them.'
 		}
 	);
 
@@ -49,17 +61,27 @@ export function createExpenseMcpServer(db: Database): McpServer {
 		'list_groups',
 		{
 			title: 'List groups',
-			description: 'Every active group with its currency and total spend.',
+			description:
+				'Groups with their currency and total spend. By default both active and archived ' +
+				'groups are returned; each one says whether it is archived and since when.',
+			inputSchema: z.object({
+				status: z
+					.enum(['all', 'active', 'archived'])
+					.default('all')
+					.describe('Which groups to return: all (default), only active, or only archived.')
+			}),
 			annotations: READ_ONLY
 		},
-		async () => {
-			const groups = await listGroupsWithTotals(db);
+		async ({ status }) => {
+			const groups = await listGroupsWithTotals(db, { status });
 			return json(
-				groups.map(({ group, totalMinor }) => ({
+				groups.map(({ group, totalMinor, archivedAt }) => ({
 					id: group.id,
 					name: group.name,
 					description: group.description,
 					currency: group.currency.code,
+					archived: archivedAt !== null,
+					archivedAt: archivedAt?.toISOString() ?? null,
 					totalMinor,
 					total: formatMinor(totalMinor, group.currency)
 				}))
@@ -76,12 +98,12 @@ export function createExpenseMcpServer(db: Database): McpServer {
 			annotations: READ_ONLY
 		},
 		async ({ groupId }) => {
-			const group = await getGroup(db, groupId);
+			const group = await getGroup(db, groupId, { includeArchived: true });
 			if (!group) return notFound(groupId);
 
 			const balances = await getGroupBalances(db, groupId, group.members);
 			return json({
-				group: { id: group.id, name: group.name, currency: group.currency.code },
+				group: groupInfo(group),
 				balances: balances.map((balance) => ({
 					memberId: balance.memberId,
 					name: balance.person.name,
@@ -110,12 +132,12 @@ export function createExpenseMcpServer(db: Database): McpServer {
 			annotations: READ_ONLY
 		},
 		async ({ groupId, limit }) => {
-			const group = await getGroup(db, groupId);
+			const group = await getGroup(db, groupId, { includeArchived: true });
 			if (!group) return notFound(groupId);
 
 			const expenses = await listExpenses(db, groupId);
 			return json({
-				group: { id: group.id, name: group.name, currency: group.currency.code },
+				group: groupInfo(group),
 				totalCount: expenses.length,
 				expenses: expenses.slice(0, limit).map((expense) => ({
 					id: expense.id,
